@@ -1,0 +1,69 @@
+rules_version = '2';
+
+// VoteWise – Firestore security rules
+// ------------------------------------------------
+// Principles:
+//   1. Deny by default. Every collection requires an explicit allow.
+//   2. Users can only read/write their OWN data (uid match).
+//   3. Validate shape & types on write — never trust the client.
+//   4. Votes are immutable once cast (one-vote-per-user enforcement).
+//   5. No PII like Aadhaar/EPIC numbers should ever be stored here.
+//
+// Deploy:  firebase deploy --only firestore:rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isString(v, max) {
+      return v is string && v.size() <= max;
+    }
+
+    // ---------- /votes/{uid} ----------
+    // Each authenticated user has exactly one vote document.
+    // Allowed fields: candidateId (string), createdAt (timestamp).
+    match /votes/{uid} {
+      allow read: if isOwner(uid);
+
+      // Create only if document does not yet exist (immutability gate).
+      allow create: if isOwner(uid)
+        && !exists(/databases/$(database)/documents/votes/$(uid))
+        && request.resource.data.keys().hasOnly(['candidateId', 'createdAt'])
+        && isString(request.resource.data.candidateId, 64)
+        && request.resource.data.createdAt is timestamp;
+
+      // Votes cannot be modified or deleted once cast.
+      allow update, delete: if false;
+    }
+
+    // ---------- /users/{uid}/progress/{doc} ----------
+    // Stores quiz scores, completed steps, eligibility status, level.
+    match /users/{uid}/progress/{doc} {
+      allow read, write: if isOwner(uid)
+        && (request.method == 'delete' || request.resource.data.size() <= 50);
+    }
+
+    // ---------- /users/{uid}/chat/{msgId} ----------
+    // Optional chat history (capped, sanitized client-side).
+    match /users/{uid}/chat/{msgId} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['role', 'text', 'createdAt'])
+        && request.resource.data.role in ['user', 'model']
+        && isString(request.resource.data.text, 4000)
+        && request.resource.data.createdAt is timestamp;
+      allow update: if false;
+      allow delete: if isOwner(uid);
+    }
+
+    // ---------- Catch-all deny ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
